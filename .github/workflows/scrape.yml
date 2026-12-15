@@ -1,11 +1,25 @@
 name: Scrape MM2 Values
+
+# GitHub skips most scheduled runs, so one run stays open and scrapes every 40 minutes for about
+# 5 hours, then starts the next run itself. The schedule is only a backup in case that chain breaks.
 on:
   schedule:
-    - cron: '*/40 * * * *'   # every 40 minutes
+    - cron: '13 * * * *'
   workflow_dispatch:           # allow manual run
+
+permissions:
+  contents: write
+  actions: write
+
+# never two at once: a new run waits until the current one is done
+concurrency:
+  group: scrape
+  cancel-in-progress: false
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 345
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -15,12 +29,26 @@ jobs:
           python-version: '3.11'
       - name: Install dependencies
         run: pip install requests beautifulsoup4
-      - name: Run scraper
-        run: python generate.py
-      - name: Commit and push data.json
+      - name: Scrape every 40 minutes
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data.json
-          git diff --cached --quiet || git commit -m "Update data.json"
-          git push
+          for i in 1 2 3 4 5 6 7 8; do
+            echo "::group::Scrape $i of 8 - $(date -u)"
+            git pull --rebase --quiet || true
+            if python generate.py; then
+              git add data.json
+              git diff --cached --quiet || git commit -m "Update data.json"
+              git push || echo "push failed, trying again next time"
+            else
+              git checkout data.json
+            fi
+            echo "::endgroup::"
+            [ $i -lt 8 ] && sleep 2400
+          done
+          exit 0
+      - name: Start the next run
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run scrape.yml --ref ${{ github.ref_name }}

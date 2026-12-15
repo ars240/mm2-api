@@ -1,12 +1,14 @@
+import logging
+import re
+import time
+
 import requests
 from bs4 import BeautifulSoup
-import time
-import logging
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-BASE_URL = "http://mm2values.com/"
+BASE_URL = "https://mm2values.com/"
 
 CATEGORIES = {
     "godly": "?p=godly",
@@ -22,92 +24,120 @@ CATEGORIES = {
     "misc": "?p=misc",
 }
 
+TRIES = 3
+# a page that suddenly has far fewer items than last time is treated as broken
+MIN_KEEP = 0.8
+
 cached_data = {cat: [] for cat in CATEGORIES}
 
-def scrape_category(category_name, url_suffix):
-    url = f"{BASE_URL}{url_suffix}"
-    try:
-        response = requests.get(url, timeout=15)
-        response.raise_for_status()
-    except Exception as e:
-        logger.error(f"Failed to fetch {category_name}: {e}")
-        return []
+# the site's own calculator: stackValue(i80.value,'.44','80') -> worth 0.44, item id 80
+CALC = re.compile(r"stackValue\([^,]*,\s*'([^']*)'\s*,\s*'(\d+)'")
 
-    soup = BeautifulSoup(response.text, "html.parser")
+
+def to_number(text):
+    """'4,400' -> 4400, '.44' -> 0.44, anything else -> None"""
+    text = (text or "").replace(",", "").strip()
+    if not re.fullmatch(r"\d+(\.\d*)?|\.\d+", text):
+        return None
+    number = float(text)
+    return int(number) if number.is_integer() else number
+
+
+def field(text, name):
+    match = re.search(name + r":\s*(.*?)\s*(?= - Rarity:|\n|$)", text, re.I)
+    return match.group(1).strip() if match and match.group(1).strip() else "N/A"
+
+
+def parse_item(stack, category):
+    name_tag = stack.find("b")
+    name = " ".join(name_tag.text.split()) if name_tag else ""
+    if not name:
+        return None
+
+    text = stack.get_text(separator="\n")
+    value = field(text, "Value")
+    calc = CALC.search(str(stack))
+    worth = to_number(calc.group(1)) if calc else None
+    if worth is None:
+        worth = to_number(value)
+
+    image = ""
+    img = stack.find("img")
+    if img and img.get("src"):
+        image = img["src"] if img["src"].startswith("http") else BASE_URL + img["src"]
+
+    return {
+        "id": int(calc.group(2)) if calc else None,
+        "name": name,
+        "value": value,    # the text shown on the site, e.g. "4 X (T1) Legend"
+        "worth": worth,    # the same value as a plain number, e.g. 0.44
+        "range": field(text, "Range"),
+        "demand": field(text, "Demand"),
+        "rarity": field(text, "Rarity"),
+        "stability": field(text, "Stability"),
+        "image": image,
+        "category": category,
+    }
+
+
+def parse_page(html, category):
     items = []
-
-    stackables = soup.find_all("div", class_="stackable")
-    
-    for stack in stackables:
+    for stack in BeautifulSoup(html, "html.parser").find_all("div", class_="stackable"):
         try:
-            name_tag = stack.find("b")
-            if not name_tag:
-                continue
-            name = name_tag.text.strip()
-            
-            text = stack.get_text(separator="|")
-            parts = [p.strip() for p in text.split("|") if p.strip()]
-            
-            value = "N/A"
-            demand = "N/A"
-            rarity = "N/A"
-            stability = "N/A"
-            
-            for part in parts:
-                lower_part = part.lower()
-                if lower_part.startswith("value:"):
-                    value = part.split(":", 1)[1].strip()
-                elif lower_part.startswith("demand:"):
-                    d_r = part.split("-")
-                    for dr_part in d_r:
-                        if "demand:" in dr_part.lower():
-                            demand = dr_part.split(":", 1)[1].strip()
-                        elif "rarity:" in dr_part.lower():
-                            rarity = dr_part.split(":", 1)[1].strip()
-                elif lower_part.startswith("stability:"):
-                    stability = part.split(":", 1)[1].strip()
-            
-            img_url = ""
-            img_tag = stack.find("img")
-            if img_tag and img_tag.has_attr("src"):
-                img_url = img_tag["src"]
-                if not img_url.startswith("http"):
-                    img_url = f"{BASE_URL}{img_url}"
-            
-            items.append({
-                "name": name,
-                "value": value,
-                "demand": demand,
-                "rarity": rarity,
-                "stability": stability,
-                "image": img_url,
-                "category": category_name
-            })
+            item = parse_item(stack, category)
         except Exception as e:
-            logger.warning(f"Error parsing an item in {category_name}: {e}")
+            logger.warning(f"Error parsing an item in {category}: {e}")
             continue
-
-    logger.info(f"Scraped {len(items)} items for {category_name}.")
+        if item:
+            items.append(item)
     return items
 
+
+def scrape_category(category, suffix):
+    for attempt in range(1, TRIES + 1):
+        try:
+            response = requests.get(BASE_URL + suffix, timeout=20)
+            response.raise_for_status()
+            items = parse_page(response.text, category)
+            if items:
+                return items
+            logger.warning(f"{category}: page had no items (try {attempt}/{TRIES})")
+        except requests.RequestException as e:
+            logger.warning(f"{category}: {e} (try {attempt}/{TRIES})")
+        time.sleep(3 * attempt)
+    return []
+
+
 def update_all_data():
-    logger.info("Starting scheduled scrape of all MM2 Values categories...")
-    for cat, suffix in CATEGORIES.items():
-        items = scrape_category(cat, suffix)
-        if items:
-            cached_data[cat] = items
+    """Refreshes every category. A broken one keeps its old items. Returns the names of the broken ones."""
+    failed = []
+    for category, suffix in CATEGORIES.items():
+        items, old = scrape_category(category, suffix), cached_data[category]
+        if not items or len(items) < len(old) * MIN_KEEP:
+            logger.error(f"{category}: got {len(items)} items, had {len(old)} - keeping the old ones")
+            failed.append(category)
+        else:
+            logger.info(f"{category}: {len(items)} items")
+            cached_data[category] = items
         time.sleep(1)
-    logger.info("Completed scraping all categories.")
+    return failed
+
+
+def get_updated():
+    """When the site itself last changed its values, e.g. '12/15/2026 02:04:49pm EST' (None if not found)"""
+    try:
+        html = requests.get(BASE_URL + "?p=home", timeout=20).text
+    except requests.RequestException as e:
+        logger.warning(f"home page: {e}")
+        return None
+    text = " ".join(BeautifulSoup(html, "html.parser").get_text(" ").split())
+    match = re.search(r"VALUES UPDATED:\s*(\d+/\d+/\d{4} [\d:]+\s*[ap]m \w+)", text, re.I)
+    return match.group(1) if match else None
+
 
 def get_all_items():
-    all_items = []
-    for items in cached_data.values():
-        all_items.extend(items)
-    return all_items
+    return [item for items in cached_data.values() for item in items]
 
-def get_category(cat_name):
-    return cached_data.get(cat_name, [])
 
-if __name__ == "__main__":
-    update_all_data()
-    print(f"Total items scraped: {len(get_all_items())}")
+def get_category(category):
+    return cached_data.get(category, [])
